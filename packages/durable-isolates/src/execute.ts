@@ -68,9 +68,9 @@ const ABORTED = Symbol('durable-isolates.aborted')
 /**
  * The bridge envelope for a settled durable call.
  */
-type CallEnvelope
-  = | { ok: true, value: unknown }
-    | { ok: false, error: unknown }
+type CallEnvelope =
+  | { ok: true, value: unknown }
+  | { ok: false, error: unknown }
 
 export interface ExecuteRunParams {
   /**
