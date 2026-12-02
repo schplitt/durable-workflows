@@ -17,8 +17,8 @@ packages:
 
 catalog:
   '@changesets/cli': ^3.0.3
-  '@iso4/fetch': ^0.1.1
-  '@iso4/sandbox': ^0.9.0
+  '@iso4/fetch': ^0.1.2
+  '@iso4/sandbox': ^0.10.0
   '@schplitt/eslint-config': ^1.5.4
   '@types/node': ^26.6.6
   eslint: ^10.14.0

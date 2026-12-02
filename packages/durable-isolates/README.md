@@ -232,7 +232,7 @@ A rejection is not catchable in the sandbox. Nothing is written at the offending
 
 ## Metrics
 
-Every result carries `run`, iso4's own result for the turn: `durationMs`, `cpuTimeMs`, `heapUsedBytes`, `bridgeCalls`, `stdout`, `stderr`. The kernel's own bridge calls show up there too; their names are in `KERNEL_BRIDGE_GLOBALS`.
+Every result carries `run`, iso4's own result for the turn: `durationMs`, `cpuTimeMs`, `memoryBytes`, `bridgeCalls`, `stdout`, `stderr`. The kernel's own bridge calls show up there too; their names are in `KERNEL_BRIDGE_GLOBALS`.
 
 `di.getSandbox()` hands you the iso4 sandbox for `stats()` and friends. Tear down with `di.dispose()`.
 
