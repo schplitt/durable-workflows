@@ -360,11 +360,11 @@ export interface ExecuteHandle {
  * iso4's own result for the turn as `run`; the payload beyond that is
  * outcome-specific.
  */
-export type ExecuteResult
-  = | CompletedResult
-    | SuspendedResult
-    | FailedResult
-    | RejectedResult
+export type ExecuteResult =
+  | CompletedResult
+  | SuspendedResult
+  | FailedResult
+  | RejectedResult
 
 interface ExecuteResultBase {
   /**
@@ -630,10 +630,10 @@ export type BoundaryCache = Record<string, BoundaryRecord>
  * (`durableCommit` / `boundary()`) has neither: the kernel never saw a call,
  * only a value.
  */
-export type BoundaryRecord
-  = | CompletedBoundary
-    | FailedBoundary
-    | WaitingBoundary
+export type BoundaryRecord =
+  | CompletedBoundary
+  | FailedBoundary
+  | WaitingBoundary
 
 interface BoundaryRecordBase {
   /**

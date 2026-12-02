@@ -200,10 +200,10 @@ export interface ResolvedDefinition {
  * `restart`). A run never ends 'running': it either completed, is now waiting
  * on one or more operations, or failed.
  */
-export type RunOutcome
-  = | (RunOutcomeBase & { status: 'completed' })
-    | (RunOutcomeBase & { status: 'waiting', pending: PendingOperation[] })
-    | (RunOutcomeBase & { status: 'failed', error: SerializedError })
+export type RunOutcome =
+  | (RunOutcomeBase & { status: 'completed' })
+  | (RunOutcomeBase & { status: 'waiting', pending: PendingOperation[] })
+  | (RunOutcomeBase & { status: 'failed', error: SerializedError })
 
 interface RunOutcomeBase {
   instanceId: string
@@ -256,10 +256,10 @@ export interface WorkflowInstanceHandle {
  * DISCARDED — workflows act through their steps, nobody consumes a return
  * (revisit if child workflows / awaiting another workflow ever lands).
  */
-export type InstanceOutcome
-  = | (InstanceOutcomeBase & { status: 'completed' })
-    | (InstanceOutcomeBase & { status: 'failed', error: SerializedError })
-    | (InstanceOutcomeBase & { status: 'terminated' })
+export type InstanceOutcome =
+  | (InstanceOutcomeBase & { status: 'completed' })
+  | (InstanceOutcomeBase & { status: 'failed', error: SerializedError })
+  | (InstanceOutcomeBase & { status: 'terminated' })
 
 interface InstanceOutcomeBase {
   instanceId: string
@@ -426,11 +426,11 @@ export interface SerializedError {
  * Discriminated on `status` — error exists iff failed. The workflow's return
  * value is never persisted (discarded on completion).
  */
-export type InstanceRecord
-  = | ActiveInstanceRecord
-    | CompletedInstanceRecord
-    | FailedInstanceRecord
-    | TerminatedInstanceRecord
+export type InstanceRecord =
+  | ActiveInstanceRecord
+  | CompletedInstanceRecord
+  | FailedInstanceRecord
+  | TerminatedInstanceRecord
 
 interface InstanceRecordBase {
   instanceId: string
@@ -514,16 +514,16 @@ export interface WorkflowStore {
 // Observability
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type EngineEvent
-  = | { type: 'instance', instanceId: string, status: InstanceStatus, run: number }
-    | {
-      type: 'step'
-      instanceId: string
-      stepId: string
-      /**
-       * The boundary's status this run — mirrors the kernel's `BoundaryRecord`.
-       */
-      status: 'completed' | 'failed' | 'waiting'
-      run: number
-    }
-    | { type: 'log', instanceId: string, stepId?: string, run: number, level: 'log' | 'warn' | 'error', args: unknown[] }
+export type EngineEvent =
+  | { type: 'instance', instanceId: string, status: InstanceStatus, run: number }
+  | {
+    type: 'step'
+    instanceId: string
+    stepId: string
+    /**
+     * The boundary's status this run — mirrors the kernel's `BoundaryRecord`.
+     */
+    status: 'completed' | 'failed' | 'waiting'
+    run: number
+  }
+  | { type: 'log', instanceId: string, stepId?: string, run: number, level: 'log' | 'warn' | 'error', args: unknown[] }

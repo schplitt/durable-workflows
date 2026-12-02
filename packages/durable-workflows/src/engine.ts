@@ -338,8 +338,7 @@ export function durableWorkflows(options: DurableWorkflowsOptions): DurableWorkf
       // them instead of truly re-executing.
       const pruned = Object.fromEntries(
         Object.entries(cache).filter(([key, boundary]) =>
-          boundary.seq < target.seq && key !== stepId && !key.startsWith(`${stepId}/`),
-        ),
+          boundary.seq < target.seq && key !== stepId && !key.startsWith(`${stepId}/`)),
       )
       await store.putCache(instanceId, pruned)
       return runTurn(record)
