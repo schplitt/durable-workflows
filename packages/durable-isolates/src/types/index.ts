@@ -374,13 +374,13 @@ interface ExecuteResultBase {
   cache: BoundaryCache
   /**
    * iso4's result for this turn, passed through verbatim (never reshaped):
-   * `durationMs`, `wallTimeMs`, `cpuTimeMs`, `queueWaitMs`, `heapUsedBytes`,
+   * `durationMs`, `wallTimeMs`, `cpuTimeMs`, `queueWaitMs`, `memoryBytes`,
    * `bridgeCalls`, `stdout`/`stderr`, …. Its arm follows `outcome` —
    * `completed` → `RunSuccess`, `failed` → `RunFailure`, `suspended` → iso4's
    * aborted arm (a suspension IS an abort to iso4). Which fields each arm
    * carries is iso4's contract: `queueWaitMs` is absent when no queueing
    * happened (and on `ERR_QUEUE_FULL`), the aborted arm has neither
-   * `queueWaitMs` nor `heapUsedBytes`, and an abort that falls back to socket
+   * `queueWaitMs` nor `memoryBytes`, and an abort that falls back to socket
    * teardown (a tight synchronous loop) reports zero timings and no
    * `bridgeCalls`. The clocks stop when the isolate settles — the kernel's
    * drain of in-flight dispatches afterwards is not included.

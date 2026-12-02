@@ -3026,7 +3026,7 @@ describe('per-run metrics (iso4 result passed through as `run`)', () => {
     expect(r.run.exports.default).toBe(r.result)
     expect(r.run.cpuTimeMs).toBeLessThanOrEqual(r.run.wallTimeMs)
     expect(r.run.wallTimeMs).toBeLessThanOrEqual(r.run.durationMs)
-    expect(typeof r.run.heapUsedBytes).toBe('number') // prefix runs report it
+    expect(typeof r.run.memoryBytes).toBe('number') // prefix runs report it
     expect(r.run.stdout).toEqual(['hi'])
     // The durable call crosses as the kernel's `__di_call` — filterable.
     expect(r.run.bridgeCalls.map((c) => c.name)).toEqual(['__di_call'])
