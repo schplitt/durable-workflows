@@ -1,5 +1,11 @@
 # durable-isolates
 
+## 0.5.0
+
+### Minor Changes
+
+- 071d179: chore(deps)!: update `@iso4/sandbox` to 0.10.0. `run.heapUsedBytes` is now `run.memoryBytes` (JS heap plus buffer memory), and `memoryMb` now limits both together.
+
 ## 0.4.1
 
 ### Patch Changes
