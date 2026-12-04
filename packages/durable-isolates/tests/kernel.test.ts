@@ -901,6 +901,58 @@ describe('e2e: @iso4/fetch byte bodies', () => {
   }, 20_000)
 })
 
+// The `/**` route the e2e tests above mount. @iso4/fetch 0.2 moved to rou3 1.0,
+// which changed route matching; this pins that `/**` still allows every path on
+// the host (same results as 0.1.2) and that the host/scheme/port gates still deny.
+describe('@iso4/fetch `/**` route', () => {
+  const handler = createSafeFetch({
+    pinDns: false,
+    rules: {
+      host: 'example.test',
+      httpsOnly: true,
+      routes: [{ path: '/**' }],
+      middleware: async (fctx) => {
+        const url = new URL(fctx.req.url)
+        return { status: 200, headers: {}, body: url.pathname + url.search }
+      },
+    },
+  }).handler
+
+  test.each([
+    ['https://example.test', '/'],
+    ['https://example.test/', '/'],
+    ['https://example.test/a', '/a'],
+    ['https://example.test/a/', '/a/'],
+    ['https://example.test/a/b/c/d/e', '/a/b/c/d/e'],
+    ['https://example.test/a.json', '/a.json'],
+    ['https://example.test/.well-known/x', '/.well-known/x'],
+    ['https://example.test/a/../b', '/b'],
+    ['https://example.test/a%2Fb', '/a%2Fb'],
+    ['https://example.test/a b', '/a%20b'],
+    ['https://example.test/%E2%9C%93', '/%E2%9C%93'],
+    ['https://example.test/a?x=1&y=/z', '/a?x=1&y=/z'],
+    ['https://example.test//double//slash', '//double//slash'],
+    ['https://example.test/a:b', '/a:b'],
+    ['https://example.test/**', '/**'],
+  ])('allows %s', async (url, seen) => {
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      const res = await handler(url, { method })
+      expect(res.status).toBe(200)
+      expect(res.body).toBe(seen)
+    }
+  })
+
+  test.each([
+    'http://example.test/a',
+    'https://example.test:8443/a',
+    'https://other.test/a',
+    'https://example.test.evil/a',
+    'https://user:pw@example.test/a',
+  ])('denies %s', async (url) => {
+    await expect(handler(url)).rejects.toThrow(/^fetch: /)
+  })
+})
+
 describe('values cross as JSON (converted like JSON.stringify, same on every run)', () => {
   test('a host result is read back from JSON: Date → ISO string, Map → {}, NaN → null, class → fields, function dropped', async () => {
     class Money {
