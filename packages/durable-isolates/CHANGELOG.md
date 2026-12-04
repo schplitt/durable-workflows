@@ -1,5 +1,11 @@
 # durable-isolates
 
+## 0.6.0
+
+### Minor Changes
+
+- c726649: chore(deps)!: update `@iso4/sandbox` to 0.11.0. `sandbox.memoryBudgetMb: 0` now throws, `stats().usageBytes` is gone (use `rssBytes`), and on Linux the runtime needs Landlock and seccomp (kernel 5.13+) unless `ISO4_NO_OS_SANDBOX=1` is set.
+
 ## 0.5.0
 
 ### Minor Changes
