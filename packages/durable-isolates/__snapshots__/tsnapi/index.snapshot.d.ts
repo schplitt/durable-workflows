@@ -37,6 +37,10 @@ export interface DuplicateKeyRejection extends RejectionBase {
   reason: "duplicate-key";
   detail: "used twice in this run" | "already recorded";
 }
+export interface DurableCallContext {
+  readonly key: string;
+  readonly wait: string;
+}
 export interface DurableIsolates {
   prepare: (_: PrepareOptions) => Promise<DurableIsolatesRunner>;
   getSandbox: () => Promise<Sandbox>;
@@ -87,6 +91,7 @@ export interface NonJsonCommitRejection extends NonJsonRejectionBase {
 }
 export interface PendingOperation {
   id: string;
+  wait: string;
   name: string;
   payload: unknown;
 }
@@ -126,6 +131,7 @@ export interface WaitingBoundary extends BoundaryRecordBase {
   status: "waiting";
   name: string;
   args: unknown[];
+  wait?: string;
 }
 // #endregion
 
@@ -133,7 +139,7 @@ export interface WaitingBoundary extends BoundaryRecordBase {
 export type BoundaryCache = Record<string, BoundaryRecord>;
 export type BoundaryRecord = CompletedBoundary | FailedBoundary | WaitingBoundary;
 export type CreateDurableIsolates = (_?: DurableIsolatesOptions) => DurableIsolates;
-export type DurableGlobal = (..._: any[]) => unknown;
+export type DurableGlobal = (_: DurableCallContext, ..._: any[]) => unknown;
 export type DurableGlobals = Readonly<Record<string, DurableGlobal>>;
 export type ExecuteResult = CompletedResult | SuspendedResult | FailedResult | RejectedResult;
 export type NonJsonRejection = NonJsonCallRejection | NonJsonCommitRejection;
