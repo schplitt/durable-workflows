@@ -1,5 +1,11 @@
 # durable-isolates
 
+## 0.7.0
+
+### Minor Changes
+
+- 911f0b3: feat(durable-isolates)!: give durable functions a call context with a wait token. Every durable function now gets `call: DurableCallContext` (`{ key, wait }`) before the program's arguments, and `pending` entries and waiting records carry `wait`.
+
 ## 0.6.0
 
 ### Minor Changes
