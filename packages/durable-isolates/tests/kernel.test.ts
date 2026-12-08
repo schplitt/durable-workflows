@@ -2,7 +2,7 @@ import process from 'node:process'
 import { runInNewContext } from 'node:vm'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { createSafeFetch } from '@iso4/fetch'
-import type { BoundaryCache, DurableIsolates, DurableIsolatesRunner, ExecuteResult, DurableGlobal, DurableGlobals } from '../src'
+import type { BoundaryCache, DurableCallContext, DurableIsolates, DurableIsolatesRunner, ExecuteResult, DurableGlobal, DurableGlobals } from '../src'
 import { durableIsolates, isValidGlobalName, KERNEL_BRIDGE_GLOBALS, RESERVED_GLOBALS, SuspendIsolate } from '../src'
 
 // A shim (a string import) that forms the key IN THE SANDBOX two ways:
@@ -82,7 +82,7 @@ describe('durable calls (key from the sandbox)', () => {
   test('forwards all args; repeated names get distinct keys', async () => {
     const seen: unknown[] = []
     const globals: DurableGlobals = {
-      echo: (a, b) => {
+      echo: (_call, a, b) => {
         seen.push([a, b])
         return { a, b }
       },
@@ -103,7 +103,7 @@ describe('durable calls (key from the sandbox)', () => {
 
   test('parallel leaf calls: keys form in source order even when the second completes first', async () => {
     const globals: DurableGlobals = {
-      echo: async (v) => {
+      echo: async (_call, v) => {
         await new Promise((resolve) => {
           setTimeout(resolve, v === 'first' ? 40 : 5) // the second call finishes first
         })
@@ -141,7 +141,7 @@ describe('durable calls (key from the sandbox)', () => {
 
 describe('boundary records carry the call (name + args)', () => {
   test('completed: the record holds the dispatched name and the forwarded args', async () => {
-    const globals: DurableGlobals = { echo: (a, b) => ({ a, b }) }
+    const globals: DurableGlobals = { echo: (_call, a, b) => ({ a, b }) }
     const code = `import { call } from 'tools'; export default await call('echo', 'p', { n: 1, tags: ['x'] })`
 
     const r = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
@@ -184,7 +184,7 @@ describe('boundary records carry the call (name + args)', () => {
     const seen: unknown[][] = []
     let approved = false
     const globals: DurableGlobals = {
-      gate: (...args) => {
+      gate: (_call, ...args) => {
         seen.push(args)
         if (!approved)
           throw new SuspendIsolate({ need: 'approval' })
@@ -195,7 +195,7 @@ describe('boundary records carry the call (name + args)', () => {
 
     const r1 = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
     expect(r1.outcome).toBe('suspended')
-    expect(r1.cache['gate#0']).toEqual({ seq: 0, status: 'waiting', name: 'gate', args: [{ subject: 's-1' }], scope: '', order: 0 })
+    expect(r1.cache['gate#0']).toEqual({ seq: 0, status: 'waiting', name: 'gate', args: [{ subject: 's-1' }], scope: '', order: 0, wait: expect.any(String) })
 
     approved = true
     const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result
@@ -407,6 +407,201 @@ describe('suspension (SuspendIsolate + re-dispatch resume)', () => {
       return
     expect(r2.pending[0]?.id).toBe(r1.pending[0]?.id) // same boundary, same id
     expect(dispatches).toBe(2)
+  }, 15_000)
+})
+
+describe('the call context (key + wait token)', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+  test('a forged fresh key through the raw bridge: the function sees that key as call.key and a fresh token', async () => {
+    const seen: { key: string, wait: string, frozen: boolean, args: unknown[] }[] = []
+    const globals: DurableGlobals = {
+      probe: (call, ...args) => {
+        seen.push({ key: call.key, wait: call.wait, frozen: Object.isFrozen(call), args })
+        return 'ok'
+      },
+    }
+    const code = `export default await globalThis.__di_call('evil#0', 'probe', '["claimed-key"]', undefined, 0, '')`
+
+    const r = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
+    expect(r.outcome === 'completed' && r.result).toBe('ok')
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.key).toBe('evil#0') // the kernel's key, not a forwarded arg
+    expect(seen[0]!.wait).toMatch(UUID)
+    expect(seen[0]!.frozen).toBe(true)
+    expect(seen[0]!.args).toEqual(['claimed-key']) // what the program forwards comes after
+    expect(r.cache['evil#0']).not.toHaveProperty('wait') // a completed record carries no token
+  }, 15_000)
+
+  test('the token is kept across a resume and when a resumed call suspends again, and new after the record is deleted', async () => {
+    const waits: string[] = []
+    let suspends = 2
+    const globals: DurableGlobals = {
+      gate: (call) => {
+        waits.push(call.wait)
+        if (suspends-- > 0)
+          throw new SuspendIsolate({})
+        return 'opened'
+      },
+    }
+    const code = `import { step } from 'tools'; export default await step('g', 'gate', {})`
+
+    const r1 = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
+    expect(r1.outcome).toBe('suspended')
+    if (r1.outcome !== 'suspended')
+      return
+    const t1 = waits[0]!
+    expect(t1).toMatch(UUID)
+    expect(r1.cache.g).toMatchObject({ status: 'waiting', wait: t1 }) // the token the dispatch read
+    expect(r1.pending).toEqual([{ id: 'g', wait: t1, name: 'gate', payload: {} }])
+
+    const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result
+    expect(r2.outcome).toBe('suspended')
+    if (r2.outcome !== 'suspended')
+      return
+    expect(waits[1]).toBe(t1) // the resume sees the stored token
+    expect(r2.pending).toEqual([{ id: 'g', wait: t1, name: 'gate', payload: {} }]) // suspended again: the same wait
+    expect(r2.cache.g).toMatchObject({ status: 'waiting', wait: t1 })
+
+    const r3 = await runner.execute({ code, cache: r2.cache, durableGlobals: globals }).result
+    expect(r3.outcome === 'completed' && r3.result).toBe('opened')
+    expect(waits[2]).toBe(t1)
+    expect(r3.cache.g).toEqual({ seq: 0, status: 'completed', name: 'gate', args: [{}], scope: '', order: 0, value: 'opened' })
+
+    const { g: _dropped, ...withoutRecord } = r1.cache
+    const r4 = await runner.execute({ code, cache: withoutRecord, durableGlobals: globals }).result
+    expect(r4.outcome === 'completed' && r4.result).toBe('opened')
+    expect(waits[3]).toMatch(UUID)
+    expect(waits[3]).not.toBe(t1) // a deleted record is a new wait
+  }, 15_000)
+
+  test('an answer given under the token while the instance re-ran unanswered is still found', async () => {
+    const answers = new Map<string, string>()
+    const globals: DurableGlobals = {
+      approve: (call) => {
+        const answer = answers.get(call.wait)
+        if (answer === undefined)
+          throw new SuspendIsolate({})
+        return answer
+      },
+    }
+    const code = `import { step } from 'tools'; export default await step('a', 'approve')`
+
+    const r1 = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
+    expect(r1.outcome).toBe('suspended')
+    if (r1.outcome !== 'suspended')
+      return
+    const t1 = r1.pending[0]!.wait
+
+    const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result // re-run before the answer arrived
+    expect(r2.outcome).toBe('suspended')
+    if (r2.outcome !== 'suspended')
+      return
+    expect(r2.pending[0]!.wait).toBe(t1)
+    expect(r2.cache.a).toMatchObject({ status: 'waiting', wait: t1 })
+
+    answers.set(t1, 'yes') // the answer to the first pending entry
+    const r3 = await runner.execute({ code, cache: r2.cache, durableGlobals: globals }).result
+    expect(r3.outcome === 'completed' && r3.result).toBe('yes')
+  }, 15_000)
+
+  test('a dispatch that suspends without reading call.wait still stores a token, and its resume gets it', async () => {
+    let resumedWith: string | undefined
+    let first = true
+    const globals: DurableGlobals = {
+      gate: (call) => {
+        if (first) {
+          first = false
+          throw new SuspendIsolate({})
+        }
+        resumedWith = call.wait
+        return 'ok'
+      },
+    }
+    const code = `import { step } from 'tools'; export default await step('g', 'gate')`
+
+    const r1 = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
+    expect(r1.outcome).toBe('suspended')
+    if (r1.outcome !== 'suspended')
+      return
+    const wait = r1.pending[0]!.wait
+    expect(wait).toMatch(UUID)
+    expect(r1.cache.g).toMatchObject({ wait })
+
+    const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result
+    expect(r2.outcome === 'completed' && r2.result).toBe('ok')
+    expect(resumedWith).toBe(wait)
+  }, 15_000)
+
+  test('durableImports functions get the call context first', async () => {
+    const di = durableIsolates()
+    const seen: unknown[] = []
+    const r = await di.prepare({
+      durableImports: { acme: { users: { find: (call: DurableCallContext, email: string) => {
+        seen.push({ key: call.key, wait: call.wait, email })
+        return 'u-1'
+      } } } },
+    })
+    const r1 = await r.execute({ code: `import { users } from 'acme'; export default await users.find('a@b.c')`, cache: {} }).result
+    expect(r1.outcome === 'completed' && r1.result).toBe('u-1')
+    expect(seen).toEqual([{ key: 'acme.users.find#0', wait: expect.stringMatching(UUID), email: 'a@b.c' }])
+    await di.dispose()
+  }, 20_000)
+
+  test('the sandbox never sees the token: a lookup on a waiting key, a divergence', async () => {
+    const globals: DurableGlobals = {
+      gate: () => {
+        throw new SuspendIsolate({})
+      },
+    }
+    const r1 = await runner.execute({ code: `import { step } from 'tools'; export default await step('g', 'gate', 1)`, cache: {}, durableGlobals: globals }).result
+    expect(r1.outcome).toBe('suspended')
+    if (r1.outcome !== 'suspended')
+      return
+    const wait = r1.pending[0]!.wait
+
+    const lookup = await runner.execute({
+      code: `import { durableLookup } from 'durable-isolates:internal'; export default JSON.stringify(await durableLookup('g'))`,
+      cache: r1.cache,
+      durableGlobals: globals,
+    }).result
+    expect(lookup.outcome === 'completed' && lookup.result).toBe('{"hit":false}')
+
+    const diverged = await runner.execute({ code: `import { step } from 'tools'; export default await step('g', 'gate', 2)`, cache: r1.cache, durableGlobals: globals }).result
+    expect(diverged.outcome).toBe('rejected')
+    if (diverged.outcome !== 'rejected')
+      return
+    expect(diverged.rejection).toMatchObject({ reason: 'divergence', mismatch: 'args' })
+    expect(JSON.stringify(diverged.rejection)).not.toContain(wait)
+  }, 15_000)
+
+  test('an old waiting record without a token resumes and gets one', async () => {
+    const waits: string[] = []
+    let answered = false
+    const globals: DurableGlobals = {
+      gate: (call) => {
+        waits.push(call.wait)
+        if (!answered)
+          throw new SuspendIsolate({})
+        return 'ok'
+      },
+    }
+    const code = `import { step } from 'tools'; export default await step('g', 'gate')`
+    const old: BoundaryCache = { g: { seq: 0, status: 'waiting', name: 'gate', args: [], scope: '', order: 0 } }
+
+    const r1 = await runner.execute({ code, cache: old, durableGlobals: globals }).result
+    expect(r1.outcome).toBe('suspended')
+    if (r1.outcome !== 'suspended')
+      return
+    expect(waits[0]).toMatch(UUID)
+    const wait = r1.pending[0]!.wait
+    expect(wait).toBe(waits[0]) // the token it got is the one it stores
+    expect(r1.cache.g).toMatchObject({ status: 'waiting', wait })
+
+    answered = true
+    const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result
+    expect(r2.outcome === 'completed' && r2.result).toBe('ok')
+    expect(waits[1]).toBe(wait)
   }, 15_000)
 })
 
@@ -814,28 +1009,27 @@ describe('e2e: @iso4/fetch mounted durably', () => {
     let gets = 0
     let deletes = 0
 
-    const globals: DurableGlobals = {
-      fetch: createSafeFetch({
-        pinDns: false,
-        rules: {
-          host: 'example.test',
-          httpsOnly: true,
-          routes: [{ path: '/**' }],
-          middleware: async (fctx) => {
-            const method = fctx.req.method
-            const path = new URL(fctx.req.url).pathname
-            if (method === 'GET')
-              gets += 1
-            if (method === 'DELETE') {
-              deletes += 1
-              if (!approved)
-                throw new SuspendIsolate({ method, path })
-            }
-            return { status: 200, headers: { 'content-type': 'application/json' }, body: { ok: true, method, path } }
-          },
+    const safeFetch = createSafeFetch({
+      pinDns: false,
+      rules: {
+        host: 'example.test',
+        httpsOnly: true,
+        routes: [{ path: '/**' }],
+        middleware: async (fctx) => {
+          const method = fctx.req.method
+          const path = new URL(fctx.req.url).pathname
+          if (method === 'GET')
+            gets += 1
+          if (method === 'DELETE') {
+            deletes += 1
+            if (!approved)
+              throw new SuspendIsolate({ method, path })
+          }
+          return { status: 200, headers: { 'content-type': 'application/json' }, body: { ok: true, method, path } }
         },
-      }).handler,
-    }
+      },
+    }).handler
+    const globals: DurableGlobals = { fetch: (_call, url, init) => safeFetch(url, init) }
 
     const code = `import { call } from 'tools'
       const read = await call('fetch', 'https://example.test/inventory').then((r) => r.body)
@@ -867,8 +1061,8 @@ describe('e2e: @iso4/fetch mounted durably', () => {
 describe('e2e: @iso4/fetch byte bodies', () => {
   // Shared fetch wiring: `decode` chooses whether the middleware hands the kernel
   // raw bytes (what a real HTTP body is) or text.
-  const fetchGlobals = (decode: boolean): DurableGlobals => ({
-    fetch: createSafeFetch({
+  const fetchGlobals = (decode: boolean): DurableGlobals => {
+    const safeFetch = createSafeFetch({
       pinDns: false,
       rules: {
         host: 'example.test',
@@ -879,8 +1073,9 @@ describe('e2e: @iso4/fetch byte bodies', () => {
           return { status: 200, headers: { 'content-type': 'text/plain' }, body: decode ? new TextDecoder().decode(bytes) : bytes }
         },
       },
-    }).handler,
-  })
+    }).handler
+    return { fetch: (_call, url, init) => safeFetch(url, init) }
+  }
   const code = `import { call } from 'tools'
     export default await call('fetch', 'https://example.test/file').then((r) => r.body)`
 
@@ -989,7 +1184,7 @@ describe('values cross as JSON (converted like JSON.stringify, same on every run
   test('sandbox args are written as JSON on the real object: toJSON honoured, class flattened, getter read once', async () => {
     const seen: unknown[] = []
     const globals: DurableGlobals = {
-      save: (...args) => {
+      save: (_call, ...args) => {
         seen.push(args)
         return 'saved'
       },
@@ -1052,7 +1247,7 @@ describe('values cross as JSON (converted like JSON.stringify, same on every run
   test('an own __proto__ key in a sandbox value reaches the global as data, not as a prototype', async () => {
     let inside: unknown
     const globals: DurableGlobals = {
-      inspect: (o) => {
+      inspect: (_call, o) => {
         inside = { keys: Object.keys(o as object), isAdmin: (o as { isAdmin?: unknown }).isAdmin }
         return 'ok'
       },
@@ -1339,7 +1534,7 @@ describe('what JSON refuses rejects the run (bigint, cycles)', () => {
   test('the shim uses captured JSON intrinsics: a program patching JSON.stringify cannot change what crosses', async () => {
     const seen: unknown[] = []
     const globals: DurableGlobals = {
-      save: (...args) => {
+      save: (_call, ...args) => {
         seen.push(args)
         return 'ok'
       },
@@ -1435,7 +1630,7 @@ describe('prototype-named keys are plain cache entries', () => {
   test('"constructor" and "toString" keys are ordinary misses, then ordinary entries', async () => {
     const seen: string[] = []
     const globals: DurableGlobals = {
-      echo: (v) => {
+      echo: (_call, v) => {
         seen.push(String(v))
         return v
       },
@@ -1472,7 +1667,7 @@ describe('replay divergence (recorded key, different call)', () => {
   test('reordered parallel calls diverge: echo#0 was recorded for other args', async () => {
     let echoes = 0
     const globals: DurableGlobals = {
-      echo: (v) => {
+      echo: (_call, v) => {
         echoes += 1
         return v
       },
@@ -1618,7 +1813,7 @@ describe('replay divergence (recorded key, different call)', () => {
   test('a global that edits its options in place does not rewrite the recorded args', async () => {
     let sends = 0
     const globals: DurableGlobals = {
-      send: (opts) => {
+      send: (_call, opts) => {
         sends += 1
         ;(opts as { retries?: number }).retries ??= 3 // defaulting in place — common and harmless
         return 'sent'
@@ -1638,7 +1833,7 @@ describe('replay divergence (recorded key, different call)', () => {
   test('a waiting global that edits its options can still be resumed', async () => {
     let ready = false
     const globals: DurableGlobals = {
-      sleep: (o) => {
+      sleep: (_call, o) => {
         ;(o as { until?: number }).until ??= 123
         if (!ready)
           throw new SuspendIsolate({})
@@ -1649,7 +1844,7 @@ describe('replay divergence (recorded key, different call)', () => {
 
     const r1 = await runner.execute({ code, cache: {}, durableGlobals: globals }).result
     expect(r1.outcome).toBe('suspended')
-    expect(r1.cache.nap).toEqual({ seq: 0, status: 'waiting', name: 'sleep', args: [{ ms: 5 }], scope: '', order: 0 })
+    expect(r1.cache.nap).toEqual({ seq: 0, status: 'waiting', name: 'sleep', args: [{ ms: 5 }], scope: '', order: 0, wait: expect.any(String) })
 
     ready = true
     const r2 = await runner.execute({ code, cache: r1.cache, durableGlobals: globals }).result
@@ -1758,14 +1953,14 @@ describe('pinned edge cases', () => {
     expect(r.outcome).toBe('suspended')
     if (r.outcome !== 'suspended')
       return
-    expect(r.pending).toEqual([{ id: 'g', name: 'gate', payload: { need: 'approval' } }])
+    expect(r.pending).toEqual([{ id: 'g', wait: expect.any(String), name: 'gate', payload: { need: 'approval' } }])
     expect(r.cache.g).toMatchObject({ status: 'waiting' })
     expect(r.run.status).toBe('completed') // iso4's own arm is passed through
   }, 15_000)
 
   test('two parallel suspensions give two pending entries', async () => {
     const globals: DurableGlobals = {
-      gate: async (who) => {
+      gate: async (_call, who) => {
         await new Promise((resolve) => {
           setTimeout(resolve, 10)
         })
@@ -2120,7 +2315,7 @@ describe('deep values (iso4 >= 0.6.3 has no host → sandbox nesting cap)', () =
   test('a deep committed value and deep args work on the first run and on replay', async () => {
     const seen: unknown[] = []
     const globals: DurableGlobals = {
-      save: (v) => {
+      save: (_call, v) => {
         seen.push(leafOf(v))
         return 'saved'
       },
@@ -2248,7 +2443,7 @@ describe('issue order (position) divergence', () => {
   test('parallel calls keep source-order positions whichever finishes first → no divergence on replay', async () => {
     let delays: Record<string, number> = { first: 40, second: 5 }
     const g: DurableGlobals = {
-      echo: async (v) => {
+      echo: async (_call, v) => {
         await new Promise((resolve) => {
           setTimeout(resolve, delays[v as string])
         })
@@ -2292,7 +2487,7 @@ describe('issue order (position) divergence', () => {
 
   test('parallel boundaries: each body numbers its own ops; interleaving cannot shift them', async () => {
     const g: DurableGlobals = {
-      slow: async (v) => {
+      slow: async (_call, v) => {
         await new Promise((resolve) => {
           setTimeout(resolve, v === 'x' ? 30 : 5)
         })
@@ -2512,7 +2707,7 @@ describe('history rules (keys are used once, globals must be mounted)', () => {
 
   test('the used-key set is per run: two concurrent runs reuse the same keys independently', async () => {
     const globals: DurableGlobals = {
-      echo: async (v) => {
+      echo: async (_call, v) => {
         await new Promise((resolve) => {
           setTimeout(resolve, 20)
         })
@@ -2665,7 +2860,7 @@ describe('durableImports (generated durable modules)', () => {
     let loads = 0
     const di = durableIsolates()
     const r = await di.prepare({
-      durableImports: { acme: { load: (id: unknown) => {
+      durableImports: { acme: { load: (_call: DurableCallContext, id: unknown) => {
         loads += 1
         return `L:${String(id)}`
       }, inventory: { count: () => 3 } } },
@@ -2701,7 +2896,7 @@ describe('durableImports (generated durable modules)', () => {
     })
     const code = `import { approve } from 'acme'; export default await approve({ amount: 1 })`
     const r1 = await r.execute({ code, cache: {} }).result
-    expect(r1.outcome === 'suspended' && r1.pending).toEqual([{ id: 'acme.approve#0', name: 'acme.approve', payload: { ticket: 't-1' } }])
+    expect(r1.outcome === 'suspended' && r1.pending).toEqual([{ id: 'acme.approve#0', wait: expect.any(String), name: 'acme.approve', payload: { ticket: 't-1' } }])
 
     const viaImports = await r.execute({ code, cache: r1.cache, durableImports: { acme: { approve: () => 'via-imports' } } }).result
     expect(viaImports.outcome === 'completed' && viaImports.result).toBe('via-imports')
@@ -2728,7 +2923,7 @@ describe('durableImports (generated durable modules)', () => {
 
   test('leaves named op/durableCall/nextKey, nested odd names, and typed host functions all work', async () => {
     const di = durableIsolates()
-    const typed = (id: string): string => `T:${id}` // an ordinary typed function fits DurableModule
+    const typed = (_call: DurableCallContext, id: string): string => `T:${id}` // an ordinary typed function fits DurableModule
     const r = await di.prepare({
       globals: { 'my-tool': () => 'tool!' }, // not an identifier: reachable as globalThis['my-tool']
       durableImports: { acme: { op: () => 'op!', nextKey: () => 'nk!', typed, café: () => 'café!', util: { 'bad-name': () => 'odd', ['__proto__']: () => 'proto' } } }, // computed key: an OWN leaf named __proto__
@@ -2759,7 +2954,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
   test('a durable call records, and a second run with the cache replays it; durableImports and plain globals work too', async () => {
     let loads = 0
     const di = durableIsolates()
-    const acme = { load: (id: string) => {
+    const acme = { load: (_call: DurableCallContext, id: string) => {
       loads += 1
       return `L:${id}`
     } }
@@ -2847,7 +3042,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
   test('the kernel default maxBridgeCalls (1000) applies to a one-off with no limits given; a caller limit overrides it', async () => {
     const di = durableIsolates()
     const code = `import { call } from 'tools'; const out = []; for (let i = 0; i < 30; i++) out.push(await call('ping', i)); export default out.length`
-    const durableGlobals: DurableGlobals = { ping: (i: number) => i }
+    const durableGlobals: DurableGlobals = { ping: (_call, i: number) => i }
     const r1 = await di.run({ code, cache: {}, imports: { tools: SHIM }, durableGlobals }).result
     expect(r1.outcome === 'completed' && r1.result).toBe(30) // well past iso4's own default of 10
     const r2 = await di.run({ code, cache: {}, imports: { tools: SHIM }, durableGlobals, limits: { maxBridgeCalls: 5 } }).result
@@ -2867,7 +3062,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
 
   test('a replay costs one bridge call per recorded call it reaches and one per finished boundary; records inside a finished boundary cost nothing', async () => {
     const di = durableIsolates()
-    const durableGlobals: DurableGlobals = { ping: (i: number) => i }
+    const durableGlobals: DurableGlobals = { ping: (_call, i: number) => i }
     const r1 = await di.run({ code: COUNTED, cache: {}, imports: { tools: SHIM }, durableGlobals }).result
     expect(r1.outcome).toBe('completed')
     expect(Object.keys(r1.cache)).toHaveLength(9)
@@ -2881,7 +3076,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
   test('a boundary that suspended in its body has no record yet; its replay costs the lookup plus each call', async () => {
     const di = durableIsolates()
     const durableGlobals: DurableGlobals = {
-      ping: (i: number) => i,
+      ping: (_call, i: number) => i,
       wait: () => {
         throw new SuspendIsolate({})
       },
@@ -2900,7 +3095,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
 
   test('a replay that hits maxBridgeCalls fails with the limit code; the returned cache completes with a higher limit', async () => {
     const di = durableIsolates()
-    const durableGlobals: DurableGlobals = { ping: (i: number) => i }
+    const durableGlobals: DurableGlobals = { ping: (_call, i: number) => i }
     const r1 = await di.run({ code: COUNTED, cache: {}, imports: { tools: SHIM }, durableGlobals }).result
     expect(r1.outcome).toBe('completed')
     const r2 = await di.run({ code: COUNTED, cache: r1.cache, imports: { tools: SHIM }, durableGlobals, limits: { maxBridgeCalls: 4 } }).result
@@ -2924,7 +3119,7 @@ describe('one-off runs (di.run, a fresh isolate per call)', () => {
     } }
     const code = `import { step } from 'tools'; export default await step('g', 'approve', {})`
     const r1 = await di.run({ code, cache: {}, imports: { tools: SHIM }, durableGlobals }).result
-    expect(r1.outcome === 'suspended' && r1.pending).toEqual([{ id: 'g', name: 'approve', payload: { t: 1 } }])
+    expect(r1.outcome === 'suspended' && r1.pending).toEqual([{ id: 'g', wait: expect.any(String), name: 'approve', payload: { t: 1 } }])
     approved = true
     const r2 = await di.run({ code, cache: r1.cache, imports: { tools: SHIM }, durableGlobals }).result
     expect(r2.outcome === 'completed' && r2.result).toBe('ok')

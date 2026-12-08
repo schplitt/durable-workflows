@@ -27,7 +27,7 @@ const di = durableIsolates()
 
 const runner = await di.prepare({
   durableImports: {
-    reports: { load: id => db.reports.get(id) },
+    reports: { load: (call, id) => db.reports.get(id) },
   },
 })
 
@@ -46,9 +46,13 @@ cache = r.cache // save this
 
 Run it again with the saved cache and `load('r-1')` is answered from the cache. `db.reports.get` is not called a second time.
 
+Every durable function gets `call` as its first argument, from the kernel. The program's arguments come after it. `call.key` is the cache key of this call. The program chooses it, so it says nothing about who asked. `call.wait` is the token for a pause (see below). The kernel mints it, and the program cannot set it.
+
 ## Pausing
 
 A durable function can pause the run by throwing `SuspendIsolate`. The run stops, the call is recorded as waiting, and you get the result back with `outcome: 'suspended'`.
+
+The kernel gives each pause a token, `call.wait`. Store the human's answer under it in your own database, and look it up there when the function runs again:
 
 <!-- eslint-skip -->
 
@@ -57,12 +61,14 @@ import { SuspendIsolate } from 'durable-isolates'
 
 const runner = await di.prepare({
   durableImports: {
-    approvals: {
-      ask: async (id) => {
-        const answer = await db.approvals.get(id)
-        if (!answer)
-          throw new SuspendIsolate({ id }) // pause, the payload is for you
-        return answer
+    users: {
+      remove: async (call, id) => {
+        const answer = await db.answers.get(instanceId, call.wait)
+        if (answer === 'yes')
+          return db.users.delete(id, { idempotencyKey: call.wait })
+        if (answer === 'no')
+          throw new Error('Declined')
+        throw new SuspendIsolate({ id }) // pause, the payload is for you
       },
     },
   },
@@ -70,12 +76,27 @@ const runner = await di.prepare({
 
 const r = await runner.execute({ code, cache }).result
 if (r.outcome === 'suspended')
-  r.pending // [{ id: 'approvals.ask#0', name: 'approvals.ask', payload: { id } }]
+  r.pending // [{ id: 'users.remove#0', wait: '7f3c…', name: 'users.remove', payload: { id } }]
 ```
 
-To continue, run the same code with `r.cache` again. The program replays up to the waiting call, which asks `ask` again. Nothing is injected from outside: the function looks at your systems and either answers or pauses again.
+Show the human what the program asked, `r.cache[p.id].args`, and save their answer under `p.wait`. To continue, run the same code with `r.cache` again. The program replays up to the waiting call, which runs `remove` again with the same `call.wait`. Nothing is injected from outside: the function looks at your systems and either answers or pauses again.
 
-When a durable call suspended, `pending` holds one or more entries, in no fixed order. After `handle.suspend()` it can be empty. One round does not promise every parallel wait: the run stops at the first suspension, and calls that had not reached the host yet show up in a later round. Nothing is lost. Loop until the outcome is no longer `suspended`:
+The token rules:
+
+- The first run of a call gets a new token. It is created when the function reads it, and always when the call pauses.
+- A call that pauses stores its token on the waiting record (`r.cache[key].wait`) and on `pending`.
+- Running that waiting call again hands it the same token.
+- If it pauses again, it keeps the same token: the token stays until the wait ends, so an answer given while the instance re-ran is not lost. Only deleting the record starts over with a new token.
+- A call that reads an answer and then pauses again for a second answer must key that stage itself (for example `${call.wait}:2`), because the same token would find the first answer again.
+- A waiting record from an older version has no token. When it runs again, it gets one the first time the function reads `call.wait`, or when it pauses again (then the token is stored).
+
+The sandbox never sees `wait`. Treat it as a lookup key, not as a password: check that whoever answers may answer.
+
+A call can run more than once. If your process crashes after the action but before the cache is saved, or two processes run the same instance at once, the function runs again. Only a re-run of a waiting record gets the same token: a first run that did not pause stored no token, so its re-run gets a new one. Make the action an answer allows idempotent on `call.wait`, and run one process per instance at a time.
+
+Every mounted durable function is callable by the program, with any arguments and any new key. There is no allowlist per run. Mount only what the program may call.
+
+When a durable call suspended, `pending` holds one or more entries, in no fixed order. After `handle.suspend()` it can be empty, or hold calls that were still running and paused while the kernel waited for them. One round does not promise every parallel wait: the run stops at the first suspension, and calls that had not reached the host yet show up in a later round. Nothing is lost. Loop until the outcome is no longer `suspended`:
 
 <!-- eslint-skip -->
 
@@ -97,8 +118,8 @@ while (r.outcome === 'suspended') {
 const runner = await di.prepare({
   durableImports: {
     acme: {
-      load: id => db.get(id),
-      users: { find: email => db.users.find(email) }, // nested works too
+      load: (call, id) => db.get(id),
+      users: { find: (call, email) => db.users.find(email) }, // nested works too
     },
   },
 })
@@ -137,11 +158,11 @@ const runner = await di.prepare({
       export const step = (id, fn) => boundary(id, fn)
     `,
   },
-  durableGlobals: { load: id => db.reports.get(id) },
+  durableGlobals: { load: (call, id) => db.reports.get(id) },
 })
 ```
 
-`durableCall(key, name, ...args)` runs the host function `name` once and caches it under `key`. `boundary(key, fn)` runs `fn` in the sandbox once and caches what it returns. Keys inside a boundary are scoped to it (`step/load#0`), so branches under `Promise.all` do not collide.
+`durableCall(key, name, ...args)` runs the host function `name` once and caches it under `key`. The function gets `call` first, then `args`. `boundary(key, fn)` runs `fn` in the sandbox once and caches what it returns. Keys inside a boundary are scoped to it (`step/load#0`), so branches under `Promise.all` do not collide.
 
 ## Plain imports and globals
 
@@ -191,11 +212,11 @@ r.cache['acme.load#0']
 // { seq: 0, status: 'completed', name: 'acme.load', args: ['r-1'], scope: '', order: 0, value: {…} }
 ```
 
-| `status`    | Meaning                                    |
-| ----------- | ------------------------------------------ |
-| `completed` | done, `value` is the answer                |
-| `failed`    | threw, `error` has `name` and `message`    |
-| `waiting`   | paused by `SuspendIsolate`, will run again |
+| `status`    | Meaning                                                         |
+| ----------- | --------------------------------------------------------------- |
+| `completed` | done, `value` is the answer                                     |
+| `failed`    | threw, `error` has `name` and `message`                         |
+| `waiting`   | paused by `SuspendIsolate`, will run again; `wait` is its token |
 
 Retry and undo are edits to this object. Delete a `failed` record to run that call again. Delete every record from a `seq` on to roll back to that point.
 
@@ -313,9 +334,13 @@ The module a sandbox shim imports.
 | `durableLookup(key)`              | read the cache: `{ hit, value }`                           |
 | `durableCommit(key, value)`       | write the cache                                            |
 
+### `DurableCallContext`
+
+The first argument of every durable function: `{ key, wait }`, a new frozen object per call. `key` is the cache key, `wait` the token of this pause. See [Pausing](#pausing).
+
 ### `SuspendIsolate`
 
-`throw new SuspendIsolate(payload)` from a durable function pauses the run. `payload` is handed back on `pending`.
+`throw new SuspendIsolate(payload)` from a durable function pauses the run. `payload` is handed back on `pending`, next to `id`, `wait` and `name`.
 
 ### Names
 

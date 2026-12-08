@@ -4,6 +4,7 @@ import type {
   BoundaryRecord,
   DivergenceRejection,
   DuplicateKeyRejection,
+  DurableCallContext,
   DurableGlobal,
   DurableGlobals,
   ExecuteHandle,
@@ -11,6 +12,7 @@ import type {
   NonJsonCallRejection,
   PendingOperation,
   Rejection,
+  WaitingBoundary,
 } from './types'
 import { SuspendIsolate } from './suspend-isolate'
 import { DURABLE_CALL_GLOBAL, DURABLE_COMMIT_GLOBAL, DURABLE_LOOKUP_GLOBAL } from './shim'
@@ -277,8 +279,23 @@ export function executeRun(params: ExecuteRunParams): ExecuteHandle {
   // history says WHAT was asked at each key, not only what came back. Always
   // SETTLES (suspension and rejection resolve the sentinel) so the drain can
   // await every dispatch.
-  const dispatch = async (key: string, name: string, global: DurableGlobal, args: unknown[], argsText: string, scope: string, order: number, seq: number): Promise<CallEnvelope | typeof ABORTED> => {
+  //
+  // The global gets a fresh frozen `call` context first: the record `key` and
+  // the `wait` token. A resumed waiting record hands over its stored token
+  // (and keeps it if it suspends again); a first dispatch (or an old record
+  // without one) mints one only when the global reads it or it suspends.
+  // `resumed` is the waiting record being re-dispatched.
+  const dispatch = async (key: string, name: string, global: DurableGlobal, args: unknown[], argsText: string, scope: string, order: number, resumed: WaitingBoundary | undefined): Promise<CallEnvelope | typeof ABORTED> => {
+    const seq = resumed?.seq ?? seqNext++
     keyAtPosition.set(positionId(scope, order), key)
+    let token = resumed?.wait
+    const call: DurableCallContext = Object.freeze({
+      key,
+      get wait() {
+        token ??= crypto.randomUUID()
+        return token
+      },
+    })
     // The global gets its OWN copy: `args` is what the record stores and what
     // every replay is compared against, so a global that defaults or edits an
     // options object in place must not rewrite the history under itself. A
@@ -286,11 +303,14 @@ export function executeRun(params: ExecuteRunParams): ExecuteHandle {
     const ownArgs = JSON.parse(argsText) as unknown[]
     let returned: unknown
     try {
-      returned = await global(...ownArgs)
+      returned = await global(call, ...ownArgs)
     } catch (e) {
       if (e instanceof SuspendIsolate) {
-        cache[key] = { seq, status: 'waiting', name, args, scope, order }
-        pending.push({ id: key, name, payload: e.payload })
+        // The token stays until the wait ends: a resumed call that suspends
+        // again keeps it, so an answer given under it is not lost.
+        const wait = call.wait
+        cache[key] = { seq, status: 'waiting', name, args, scope, order, wait }
+        pending.push({ id: key, wait, name, payload: e.payload })
         return ABORTED
       }
       // Record the failure as JSON. An Error is reduced to name + message (its
@@ -464,7 +484,7 @@ export function executeRun(params: ExecuteRunParams): ExecuteHandle {
     const global = registry.get(name)
     if (typeof global !== 'function')
       return reject({ reason: 'unknown-global', key, name, message: `durable-isolates: the program called an operation no mounted global answers: the mounted globals changed since this run was recorded, or the shim routes to a name that was never mounted. ${GLOBAL_RULE}` })
-    const dispatched = dispatch(key, name, global, args, bridgeArgs[2] as string, scope, order, existing?.seq ?? seqNext++)
+    const dispatched = dispatch(key, name, global, args, bridgeArgs[2] as string, scope, order, existing)
     inFlight.add(dispatched)
     const settled = await dispatched.finally(() => inFlight.delete(dispatched))
     if (settled === ABORTED) {

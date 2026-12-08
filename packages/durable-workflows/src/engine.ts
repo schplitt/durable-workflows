@@ -179,7 +179,7 @@ export function durableWorkflows(options: DurableWorkflowsOptions): DurableWorkf
 
     const globals: Record<string, KernelGlobal> = {}
     for (const [name, global] of globalByName) {
-      globals[name] = (...forwarded: unknown[]) => {
+      globals[name] = (_call, ...forwarded: unknown[]) => {
         const [stepId, ...payload] = forwarded
         return global({ instanceId, workflow, run, stepId: String(stepId), payload })
       }

@@ -125,9 +125,9 @@ export interface PrepareOptions {
    * The durable registry: host functions a shim reaches ONLY through
    * `durableCall(key, name, …args)`, keyed by that `name`. Every call to one
    * is recorded, positioned, replayed from the cache, and can suspend the
-   * run. On a prefix, a `name` whose state is per run (auth, approval
-   * answers) can be supplied on `ExecuteOptions.durableGlobals` instead; a
-   * one-off `run` takes everything here.
+   * run. On a prefix, a `name` whose state is per run (auth) can be
+   * supplied on `ExecuteOptions.durableGlobals` instead; a one-off `run`
+   * takes everything here.
    */
   durableGlobals?: DurableGlobals
   /**
@@ -173,6 +173,49 @@ export interface PrepareOptions {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
+ * What the kernel hands every durable function (`durableGlobals` and
+ * `durableImports`) as its FIRST argument: a fresh frozen object per dispatch.
+ * The program chooses `key`, so it says nothing about who asked (the usual
+ * history rules still apply: a fresh key at a position another key holds, or
+ * a key used twice, rejects the run with a terminal `rejected` outcome,
+ * `reason: 'divergence'` / `'duplicate-key'`); `wait` is minted by the
+ * kernel, the program cannot set it, and the sandbox never sees it.
+ */
+export interface DurableCallContext {
+  /**
+   * The record key this call is stored under. Formed in the sandbox, so it is
+   * unique per cache but says nothing about who asked: not a credential.
+   */
+  readonly key: string
+  /**
+   * The token of this wait, minted by the kernel (`crypto.randomUUID()`). Use
+   * it to look up the answer to a suspension in your own store, and as the
+   * idempotency key of the action that answer allows.
+   *
+   * - A first dispatch gets a new token, created when read, and always when
+   *   the call suspends.
+   * - A dispatch that suspends stores its token on the waiting record and
+   *   hands it out on `PendingOperation.wait`.
+   * - The re-dispatch of that waiting record gets the same token, so the
+   *   function finds the answer stored under it.
+   * - A resumed call that suspends again KEEPS its token: the token stays
+   *   until the wait ends, so an answer given while the instance re-ran is
+   *   not lost. Only deleting the record starts over with a new one.
+   * - A call that reads an answer and then suspends again for a second answer
+   *   must key that stage itself (e.g. `${call.wait}:2`): the same token
+   *   would find the first answer again.
+   *
+   * It is a lookup key, not a credential: authorize whoever answers. A run
+   * can execute the same dispatch more than once (a crash after the action,
+   * two processes running one instance). Only a re-dispatch of a waiting
+   * record gets the same token (a first dispatch that does not suspend stores
+   * none), so make the action an answer allows idempotent on `wait`, and run
+   * one process per instance at a time.
+   */
+  readonly wait: string
+}
+
+/**
  * A host-side durable global for one operation `name`. A call that has to RUN (a new
  * key, or a waiting record being resumed) and finds no mounted global rejects
  * the run (`reason: 'unknown-global'`); a call answered from the cache needs
@@ -180,8 +223,18 @@ export interface PrepareOptions {
  * the call's `key` is not already completed/failed in the cache, so globals
  * never see replay of a settled boundary. A `waiting` boundary IS re-dispatched
  * (that is the resume path): the global consults host/app state and either
- * proceeds this time, suspends again, or throws. It receives ALL the args the
- * shim's `durableCall` forwarded, as they read back from JSON.
+ * proceeds this time, suspends again, or throws. Its first argument is the
+ * kernel's `call` context (`DurableCallContext`: the record `key` and the
+ * `wait` token); after it come ALL the args the shim's `durableCall`
+ * forwarded, as they read back from JSON. The approval pattern: on dispatch,
+ * look up the answer under `call.wait` in your own store; none yet → throw
+ * `SuspendIsolate`, show the human `cache[key].args` (what the program asked)
+ * and store their answer under the pending `wait`; the resume re-dispatches
+ * with the same token and finds it.
+ *
+ * Every mounted durable function is callable by the program, with any
+ * arguments and any fresh key (there is no per-run allowlist), like any
+ * global: mount only what the program may call.
  *
  * It does one of:
  * - returns a value → completed boundary; the value is written and read back
@@ -195,15 +248,17 @@ export interface PrepareOptions {
  *   `toJSON`/getter that throws) → the run is REJECTED (terminal `rejected`
  *   outcome, nothing recorded at this key).
  */
-// Parameters are `any` so an ordinary typed host function `(id: string) => …` fits.
-export type DurableGlobal = (...args: any[]) => unknown
+// The forwarded args are `any` so a typed host function `(call, id: string) => …`
+// fits; one written for the old signature (`(id: string) => …`) does not compile.
+export type DurableGlobal = (call: DurableCallContext, ...args: any[]) => unknown
 
 /**
  * Durable globals keyed by the operation `name` the shim routes to — the
  * registry at prepare, or a per-run override map on `execute` (the
- * credentials story: fresh functions per run, auth in their closure,
- * including any approval answers the function consults on re-dispatch;
- * omitted names keep the prepared default).
+ * credentials story: fresh functions per run, auth in their closure;
+ * omitted names keep the prepared default). Each gets the `call` context
+ * first (see `DurableGlobal`); approval answers are looked up under
+ * `call.wait`.
  */
 export type DurableGlobals = Readonly<Record<string, DurableGlobal>>
 
@@ -290,8 +345,8 @@ export interface ExecuteOptions {
    */
   globals?: PlainGlobalOverrides
   /**
-   * Rebind durable globals for this run (auth and approval answers captured
-   * in closure), keyed by operation `name`. Omitted names keep the prepared
+   * Rebind durable globals for this run (auth captured in closure), keyed by
+   * operation `name`. Omitted names keep the prepared
    * default; `undefined` unmounts the name for this run. A value that is
    * neither makes `execute` throw before the run starts.
    */
@@ -344,7 +399,9 @@ export interface ExecuteHandle {
    * work since the last boundary is disposable — replay redoes it), lets every
    * in-flight global dispatch FINISH and be recorded (the IO is not wasted;
    * replay fast-paths it), then resolves with `{outcome: 'suspended', ... }` —
-   * the same shape as a global suspension, with possibly-empty `pending`.
+   * the same shape as a global suspension. `pending` can be empty, or hold
+   * suspensions from dispatches that were still in flight and finished during
+   * the drain.
    * Await it in the shutdown path, persist `cache`, and re-execute later. A
    * no-op resolving the settled result when the run already finished.
    */
@@ -407,7 +464,8 @@ export interface SuspendedResult extends ExecuteResultBase {
   outcome: 'suspended'
   /**
    * Boundaries awaiting the outside world — one per waiting record written this
-   * run (empty when the run was suspended externally via `handle.suspend()`).
+   * run. After `handle.suspend()` it can be empty, or hold suspensions from
+   * dispatches that finished during the drain.
    * The caller reacts (elicit, notify, wait) and resumes by re-executing with
    * the grown cache: the waiting boundary re-dispatches and its global,
    * consulting host state, proceeds, suspends again, or throws.
@@ -596,11 +654,14 @@ export type NonJsonRejection = NonJsonCallRejection | NonJsonCommitRejection
 
 /**
  * A dispatched-but-unanswered operation, handed outward on suspension. `id` is
- * the boundary's cache key, `name` the operation that suspended, `payload` what
- * the global passed to `SuspendIsolate`.
+ * the boundary's cache key, `wait` the token of this wait (the waiting
+ * record's `wait`: store the answer under it, the re-dispatch reads it as
+ * `call.wait`), `name` the operation that suspended, `payload` what the
+ * global passed to `SuspendIsolate`.
  */
 export interface PendingOperation {
   id: string
+  wait: string
   name: string
   payload: unknown
 }
@@ -703,7 +764,8 @@ export interface FailedBoundary extends BoundaryRecordBase {
  * A boundary whose global suspended. NOT terminal: re-executing the same cache
  * re-dispatches it — that is the one resume path. Values only ever enter the
  * cache through a live dispatch or an explicit in-sandbox commit; there is no
- * way to inject a result from outside.
+ * way to inject a result from outside: store the answer in your own system
+ * under `wait`, and the re-dispatched global looks it up as `call.wait`.
  */
 export interface WaitingBoundary extends BoundaryRecordBase {
   status: 'waiting'
@@ -713,7 +775,16 @@ export interface WaitingBoundary extends BoundaryRecordBase {
   name: string
   /**
    * The args the shim forwarded to the global that suspended — the same args
-   * the re-dispatch on resume forwards again.
+   * the re-dispatch on resume forwards again. Show these to whoever answers:
+   * they are what the program asked.
    */
   args: unknown[]
+  /**
+   * The token of this wait (`DurableCallContext.wait`), written by the kernel
+   * when the dispatch suspended and handed to the re-dispatch as `call.wait`.
+   * Kernel-only: the sandbox never sees it. Optional because a cache from an
+   * older kernel has none; on resume such a record gets one the first time
+   * `call.wait` is read, or when the call suspends again (then stored).
+   */
+  wait?: string
 }
