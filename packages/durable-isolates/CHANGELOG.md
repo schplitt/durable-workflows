@@ -1,5 +1,11 @@
 # durable-isolates
 
+## 0.7.1
+
+### Patch Changes
+
+- 0bfe559: chore(deps): update @iso4/sandbox to 0.12.0. Intel Macs (darwin-x64) are no longer supported; stay on the previous release there.
+
 ## 0.7.0
 
 ### Minor Changes
